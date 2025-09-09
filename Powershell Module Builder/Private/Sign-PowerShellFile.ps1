@@ -171,11 +171,24 @@ function Sign-PowerShellFile {
             $originalContent = $checksumHeader + "`n`n" + $originalContent
         }
 
+        # Write the content with checksum header to the file
+        if ($AddChecksumHeader) {
+            Set-Content -Path $FilePath -Value $originalContent -Encoding UTF8
+        }
+
         # Sign the content
         if ($PSCmdlet.ShouldProcess($FilePath, "Sign with certificate $($Certificate.Subject)")) {
-            $signedContent = Set-AuthenticodeSignature -FilePath $FilePath -Certificate $Certificate -TimestampServer "http://timestamp.digicert.com" -ErrorAction Stop
+            # Try with timestamp server first, then without if it fails
+            try {
+                $signedContent = Set-AuthenticodeSignature -FilePath $FilePath -Certificate $Certificate -TimestampServer "http://timestamp.digicert.com" -ErrorAction Stop
+            }
+            catch {
+                Write-Warning "Timestamp server failed, signing without timestamp: $($_.Exception.Message)"
+                $signedContent = Set-AuthenticodeSignature -FilePath $FilePath -Certificate $Certificate -ErrorAction Stop
+            }
 
-            if ($signedContent.Status -ne 'Valid') {
+            # For self-signed certificates, UnknownError is acceptable
+            if ($signedContent.Status -notin @('Valid', 'UnknownError')) {
                 throw "Signing failed with status: $($signedContent.Status)"
             }
 

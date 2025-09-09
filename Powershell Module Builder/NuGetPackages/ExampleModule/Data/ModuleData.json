@@ -1,0 +1,20 @@
+{
+    "ModuleInfo": {
+        "Name": "ExampleModule",
+        "Version": "1.0.0",
+        "Description": "Example PowerShell module for testing",
+        "Author": "Test Author",
+        "Company": "Test Company"
+    },
+    "DefaultSettings": {
+        "GreetingStyle": "Friendly",
+        "Language": "English",
+        "TimeFormat": "12h"
+    },
+    "SupportedLanguages": [
+        "English",
+        "Spanish", 
+        "French"
+    ]
+}
+

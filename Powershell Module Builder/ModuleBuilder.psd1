@@ -13,9 +13,14 @@
     PowerShellVersion = '7.0'
     FunctionsToExport = @(
         'Publish-ModuleComplete',
+        'Publish-ModuleWithSigning',
         'Get-ModuleFiles',
         'New-ModuleManifestFile',
-        'Initialize-ModuleStructure'
+        'Initialize-ModuleStructure',
+        'New-ModuleFromPSM1',
+        'Sign-ModuleFiles',
+        'Unsign-ModuleFiles',
+        'Test-SigningSystem'
     )
     CmdletsToExport = @()
     VariablesToExport = @()

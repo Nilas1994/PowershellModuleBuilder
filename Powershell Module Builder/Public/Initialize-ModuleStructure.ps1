@@ -60,10 +60,10 @@ function Initialize-ModuleStructure {
         [string]$Version = "1.0.0",
 
         [Parameter(Mandatory = $false)]
-        [switch]$CreateManifest,
+        [switch]$CreateManifest = $true,
 
         [Parameter(Mandatory = $false)]
-        [switch]$CreateModuleFile,
+        [switch]$CreateModuleFile = $true,
 
         [Parameter(Mandatory = $false)]
         [switch]$Force
@@ -175,23 +175,23 @@ $Version
 # $ModuleName.psm1
 # $Description
 
-#Requires -Version 5.1
-
-# Export all functions
-Export-ModuleMember -Function *
+#Requires -Version 7.0
 
 # Get the module's root directory
 `$ModuleRoot = `$PSScriptRoot
 
 # Import private functions
-Get-ChildItem -Path "`$ModuleRoot\Private" -Filter "*.ps1" -Recurse | ForEach-Object {
+Get-ChildItem -Path "`$ModuleRoot\Private" -Filter "*.ps1" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
     . `$_.FullName
 }
 
 # Import public functions
-Get-ChildItem -Path "`$ModuleRoot\Public" -Filter "*.ps1" -Recurse | ForEach-Object {
+Get-ChildItem -Path "`$ModuleRoot\Public" -Filter "*.ps1" -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
     . `$_.FullName
 }
+
+# Export all public functions
+Export-ModuleMember -Function *
 "@
                 $moduleFilePath = Join-Path $fullModulePath "$ModuleName.psm1"
                 Set-Content -Path $moduleFilePath -Value $moduleContent -Encoding UTF8
@@ -201,7 +201,7 @@ Get-ChildItem -Path "`$ModuleRoot\Public" -Filter "*.ps1" -Recurse | ForEach-Obj
             # Create manifest if requested
             if ($CreateManifest) {
                 Write-Verbose "Creating module manifest..."
-                New-ModuleManifestFile -ModulePath $fullModulePath -ModuleName $ModuleName -Author $Author -Description $Description -Version $Version -Force
+                New-ModuleManifestFile -ModulePath $fullModulePath -ModuleName $ModuleName -Author $Author -Description $Description -Version $Version -Force:$Force
                 Write-Verbose "Created module manifest: $ModuleName.psd1"
             }
 

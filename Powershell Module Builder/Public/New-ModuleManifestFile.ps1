@@ -88,8 +88,8 @@ function New-ModuleManifestFile {
         foreach ($file in $moduleFiles.PublicFunctions) {
             try {
                 $content = Get-Content $file.FullName -Raw -ErrorAction Stop
-                # Simple regex to find function definitions
-                $functionMatches = [regex]::Matches($content, 'function\s+([a-zA-Z_][a-zA-Z0-9_-]*)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                # More specific regex to find function definitions (must be at start of line or after whitespace)
+                $functionMatches = [regex]::Matches($content, '(?:^|\s)function\s+([A-Za-z][A-Za-z0-9_-]*)\s*\{', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
                 foreach ($match in $functionMatches) {
                     $functionName = $match.Groups[1].Value
                     if ($functionName -notin $functionsToExport) {
@@ -136,7 +136,12 @@ function New-ModuleManifestFile {
 
         # Create the manifest file using the official PowerShell function
         if ($PSCmdlet.ShouldProcess($manifestPath, "Create module manifest")) {
-            Microsoft.PowerShell.Core\New-ModuleManifest -Path $manifestPath -RootModule "$ModuleName.psm1" -ModuleVersion $Version -GUID $Guid -Author $Author -CompanyName "Unknown" -Copyright "(c) $Author. All rights reserved." -Description $Description -PowerShellVersion "5.1" -FunctionsToExport $functionsToExport -CmdletsToExport $cmdletsToExport -FileList $fileList -Force:$Force
+            # Remove existing manifest if Force is specified
+            if ($Force -and (Test-Path $manifestPath)) {
+                Remove-Item $manifestPath -Force
+            }
+            
+            Microsoft.PowerShell.Core\New-ModuleManifest -Path $manifestPath -RootModule "$ModuleName.psm1" -ModuleVersion $Version -GUID $Guid -Author $Author -CompanyName "Unknown" -Copyright "(c) $Author. All rights reserved." -Description $Description -PowerShellVersion "5.1" -FunctionsToExport $functionsToExport -CmdletsToExport $cmdletsToExport -FileList $fileList
 
             Write-Verbose "Manifest created successfully at: $manifestPath"
             Write-Verbose "Exported $($functionsToExport.Count) functions and $($cmdletsToExport.Count) cmdlets"

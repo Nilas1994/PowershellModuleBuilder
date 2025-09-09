@@ -95,50 +95,11 @@ function New-CodeSigningCertificate {
             Write-Host "Generated random password for certificate export" -ForegroundColor Cyan
         }
 
-        # Create the certificate request
-        $certRequest = New-Object System.Security.Cryptography.X509Certificates.CertificateRequest(
-            "CN=$SubjectName",
-            [System.Security.Cryptography.RSA]::Create($KeyLength),
-            [System.Security.Cryptography.HashAlgorithmName]::SHA256
-        )
-
-        # Add code signing EKU (Enhanced Key Usage)
-        $certRequest.CertificateExtensions.Add(
-            [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
-                [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature,
-                $false
-            )
-        )
-
-        # Add code signing application policy
-        $codeSigningOid = [System.Security.Cryptography.Oid]::new("Code Signing", "1.3.6.1.5.5.7.3.3")
-        $certRequest.CertificateExtensions.Add(
-            [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]::new(
-                [System.Security.Cryptography.OidCollection]::new($codeSigningOid),
-                $false
-            )
-        )
-
-        # Set validity period
-        $notBefore = Get-Date
-        $notAfter = $notBefore.AddDays($ValidityPeriod)
-
-        # Create self-signed certificate
-        $certificate = $certRequest.CreateSelfSigned($notBefore, $notAfter)
+        # Use New-SelfSignedCertificate for simpler certificate creation with code signing EKU
+        $certificate = New-SelfSignedCertificate -Subject "CN=$SubjectName" -KeyUsage DigitalSignature -KeyAlgorithm RSA -KeyLength $KeyLength -HashAlgorithm SHA256 -NotBefore (Get-Date) -NotAfter (Get-Date).AddDays($ValidityPeriod) -CertStoreLocation "Cert:\CurrentUser\My" -KeyExportPolicy Exportable -KeySpec Signature -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
 
         # Set friendly name
         $certificate.FriendlyName = $FriendlyName
-
-        # Add to certificate store
-        $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($StoreName, $StoreLocation)
-        $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-
-        if ($PSCmdlet.ShouldProcess($SubjectName, "Add certificate to $StoreLocation\$StoreName store")) {
-            $store.Add($certificate)
-            Write-Host "✓ Certificate added to $StoreLocation\$StoreName store" -ForegroundColor Green
-        }
-
-        $store.Close()
 
         # Export certificate if path is provided
         if ($ExportPath) {
