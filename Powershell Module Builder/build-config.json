@@ -1,0 +1,24 @@
+{
+    "Certificate": {
+        "Subject": "CN=PowerShell Code Signing Cert",
+        "Type": "CodeSigning",
+        "CertStoreLocation": "Cert:\\CurrentUser\\My",
+        "HashAlgorithm": "sha256",
+        "KeyUsage": "DigitalSignature",
+        "FriendlyName": "PowerShell Code Signing",
+        "ValidityPeriod": "Years",
+        "ValidityPeriodUnits": 1,
+        "ExportPassword": "ModuleBuilder123!",
+        "TimestampServer": "http://timestamp.digicert.com"
+    },
+    "Signing": {
+        "FileTypes": [".ps1", ".psm1", ".psd1", ".ps1xml", ".cdxml", ".xaml"],
+        "IncludeTimestamp": true,
+        "StrongPrivateKeyProtection": true
+    },
+    "Repository": {
+        "SourceLocation": "C:\\Temp\\PowerShellLocalRepo",
+        "PublishLocation": "C:\\Temp\\PowerShellLocalRepo",
+        "InstallationPolicy": "Trusted"
+    }
+}
