@@ -1,3 +1,50 @@
+function Test-ModuleFiles {
+    <#
+    .SYNOPSIS
+        Checks if build artifacts already exist and provides options for handling them.
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$ModulePath,
+        [string]$ModuleName
+    )
+    
+    $existingFiles = @()
+    
+    # Check for build artifacts that would be created (not source files)
+    $filesToCheck = @(
+        "$ModulePath\CodeSigningCertificate.pfx"  # Only check for certificate file
+    )
+    
+    foreach ($file in $filesToCheck) {
+        if (Test-Path $file) {
+            $existingFiles += $file
+        }
+    }
+    
+    if ($existingFiles.Count -gt 0) {
+        Write-Host "`n⚠️  Found existing build artifacts:" -ForegroundColor Yellow
+        foreach ($file in $existingFiles) {
+            $relativePath = $file.Replace($ModulePath, "").TrimStart('\')
+            Write-Host "  - $relativePath" -ForegroundColor Yellow
+        }
+        
+        $overwrite = Read-Host "`nOverwrite existing build artifacts? (y/n)"
+        if ($overwrite -ne 'y' -and $overwrite -ne 'Y') {
+            throw "Build cancelled - existing build artifacts would be overwritten"
+        }
+        else {
+            Write-Host "✓ Will overwrite existing build artifacts" -ForegroundColor Green
+        }
+    }
+    else {
+        Write-Host "✓ No existing build artifacts found" -ForegroundColor Green
+    }
+    
+    return $existingFiles
+}
+
+
 function Build-Module {
     <#
     .SYNOPSIS
@@ -29,6 +76,10 @@ function Build-Module {
 
     .PARAMETER AllowUntrusted
         Allow publishing to untrusted repositories (disabled by default for safety).
+
+    .PARAMETER ModuleName
+        Name of the module for certificate management. Creates module-specific certificates
+        to avoid conflicts between different modules.
 
     .EXAMPLE
         Build-Module -Path "C:\MyModule"
@@ -83,7 +134,10 @@ function Build-Module {
         [switch]$AllowPSGallery,
         
         [Parameter(Mandatory = $false)]
-        [switch]$AllowUntrusted
+        [switch]$AllowUntrusted,
+        
+        [Parameter(Mandatory = $true)]
+        [string]$ModuleName
     )
 
     # Initialize result object
@@ -105,18 +159,22 @@ function Build-Module {
         # Determine module path (directory or PSM1 file)
         if (Test-Path $Path -PathType Container) {
             $ModulePath = $Path
-            $ModuleName = Split-Path $Path -Leaf
             Write-Host "✓ Module directory: $ModulePath" -ForegroundColor Green
         }
         elseif ((Test-Path $Path -PathType Leaf) -and ($Path.EndsWith('.psm1'))) {
             $ModulePath = Split-Path $Path -Parent
-            $ModuleName = [System.IO.Path]::GetFileNameWithoutExtension($Path)
             Write-Host "✓ PSM1 file: $Path" -ForegroundColor Green
             Write-Host "✓ Module directory: $ModulePath" -ForegroundColor Green
         }
         else {
             throw "Path must be either a directory or a .psm1 file"
         }
+        
+        Write-Host "✓ Module name: $ModuleName" -ForegroundColor Green
+
+        # Check for existing files
+        Write-Host "`nChecking for existing files..." -ForegroundColor Yellow
+        Test-ModuleFiles -ModulePath $ModulePath -ModuleName $ModuleName
 
         # Create unique build directory with module name prefix
         if ([string]::IsNullOrEmpty($BuildDirectory)) {
@@ -166,7 +224,7 @@ function Build-Module {
         # Sign all PowerShell files
         Write-Host "`nSigning PowerShell files..." -ForegroundColor Yellow
         try {
-            $signResult = Set-PowerShellFilesSignature -BuildDirectory $moduleDir -Config $config
+            $signResult = Set-PowerShellFilesSignature -BuildDirectory $moduleDir -Config $config -ModuleName $ModuleName
             $result.FilesSigned = $signResult.FilesSigned
             $result.CertificateThumbprint = $signResult.CertificateThumbprint
             Write-Host "✓ Signed $($signResult.FilesSigned) files" -ForegroundColor Green
@@ -241,14 +299,19 @@ function Build-Module {
                 Start-Process "explorer.exe" -ArgumentList $BuildDirectory
             }
             
-            $openRepo = Read-Host "Open repository directory? (y/n)"
-            if ($openRepo -eq 'y' -or $openRepo -eq 'Y') {
-                Start-Process "explorer.exe" -ArgumentList $repoPath
+            # Smart repository/package question - only ask once since they're usually the same
+            if ($repoPath -ne $BuildDirectory) {
+                $openRepo = Read-Host "Open repository directory? (y/n)"
+                if ($openRepo -eq 'y' -or $openRepo -eq 'Y') {
+                    Start-Process "explorer.exe" -ArgumentList $repoPath
+                }
             }
-            
-            $openPackage = Read-Host "Open NuGet package location? (y/n)"
-            if ($openPackage -eq 'y' -or $openPackage -eq 'Y') {
-                Start-Process "explorer.exe" -ArgumentList "/select,$($latestPackage.FullName)"
+            else {
+                # Repository and build directory are the same, just ask about the package
+                $openPackage = Read-Host "Open repository/package directory? (y/n)"
+                if ($openPackage -eq 'y' -or $openPackage -eq 'Y') {
+                    Start-Process "explorer.exe" -ArgumentList "/select,$($latestPackage.FullName)"
+                }
             }
         }
 
@@ -385,7 +448,8 @@ function Set-PowerShellFilesSignature {
     [CmdletBinding()]
     param(
         [string]$BuildDirectory,
-        [hashtable]$Config
+        [hashtable]$Config,
+        [string]$ModuleName = ""
     )
 
     $result = [PSCustomObject]@{
@@ -395,18 +459,24 @@ function Set-PowerShellFilesSignature {
     }
 
     try {
-        # Get or create certificate
-        $cert = Get-ChildItem $Config.Certificate.CertStoreLocation -CodeSigningCert | Select-Object -First 1
+        # Create module-specific certificate subject and friendly name
+        $moduleSubject = "CN=$ModuleName Code Signing Cert"
+        $moduleFriendlyName = "$ModuleName Code Signing"
+        
+        # Look for existing module-specific certificate
+        $cert = Get-ChildItem $Config.Certificate.CertStoreLocation -CodeSigningCert | 
+                Where-Object { $_.Subject -eq $moduleSubject -or $_.FriendlyName -eq $moduleFriendlyName } | 
+                Select-Object -First 1
         
         if (-not $cert) {
-            Write-Host "Creating code signing certificate..." -ForegroundColor Yellow
+            Write-Host "Creating module-specific code signing certificate for '$ModuleName'..." -ForegroundColor Yellow
             $certParams = @{
-                Subject = $Config.Certificate.Subject
+                Subject = $moduleSubject
                 Type = $Config.Certificate.Type
                 CertStoreLocation = $Config.Certificate.CertStoreLocation
                 HashAlgorithm = $Config.Certificate.HashAlgorithm
                 KeyUsage = $Config.Certificate.KeyUsage
-                FriendlyName = $Config.Certificate.FriendlyName
+                FriendlyName = $moduleFriendlyName
                 TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
             }
             
@@ -447,7 +517,64 @@ function Set-PowerShellFilesSignature {
             Write-Host "✓ Certificate created with strong private key protection" -ForegroundColor Green
         }
         else {
-            Write-Host "✓ Using existing certificate: $($cert.Thumbprint)" -ForegroundColor Green
+            Write-Host "✓ Found existing module-specific certificate: $($cert.Thumbprint)" -ForegroundColor Green
+            Write-Host "  Subject: $($cert.Subject)" -ForegroundColor Cyan
+            Write-Host "  Friendly Name: $($cert.FriendlyName)" -ForegroundColor Cyan
+            
+            # Ask if user wants to use this certificate
+            $useExisting = Read-Host "Use this existing certificate for '$ModuleName'? (y/n)"
+            if ($useExisting -ne 'y' -and $useExisting -ne 'Y') {
+                Write-Host "Creating new certificate for '$ModuleName'..." -ForegroundColor Yellow
+                
+                # Remove the existing certificate
+                $cert | Remove-Item -Force
+                
+                # Create new certificate
+                $certParams = @{
+                    Subject = $moduleSubject
+                    Type = $Config.Certificate.Type
+                    CertStoreLocation = $Config.Certificate.CertStoreLocation
+                    HashAlgorithm = $Config.Certificate.HashAlgorithm
+                    KeyUsage = $Config.Certificate.KeyUsage
+                    FriendlyName = $moduleFriendlyName
+                    TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
+                }
+                
+                # Add validity period if specified
+                if ($Config.Certificate.ValidityPeriodYears) {
+                    $certParams.NotAfter = (Get-Date).AddYears($Config.Certificate.ValidityPeriodYears)
+                }
+                
+                $cert = New-SelfSignedCertificate @certParams
+                Write-Host "✓ New certificate created: $($cert.Thumbprint)" -ForegroundColor Green
+                
+                # Install new certificate to Trusted Root store
+                Write-Host "Installing new certificate to Trusted Root store..." -ForegroundColor Yellow
+                try {
+                    $cert | Export-Certificate -FilePath "$env:TEMP\temp_cert.cer" -Force | Out-Null
+                    
+                    # Try LocalMachine\Root first (requires admin)
+                    try {
+                        Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
+                        Write-Host "✓ New certificate installed to LocalMachine\Root store" -ForegroundColor Green
+                    }
+                    catch {
+                        # Fallback to CurrentUser\Root if admin access is not available
+                        Write-Host "Admin access not available, installing to CurrentUser\Root..." -ForegroundColor Yellow
+                        Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+                        Write-Host "✓ New certificate installed to CurrentUser\Root store" -ForegroundColor Green
+                    }
+                    
+                    Remove-Item "$env:TEMP\temp_cert.cer" -Force
+                }
+                catch {
+                    Write-Warning "Failed to install new certificate to Trusted Root store: $($_.Exception.Message)"
+                    Write-Host "You may need to manually install the certificate to trust it" -ForegroundColor Yellow
+                }
+            }
+            else {
+                Write-Host "✓ Using existing certificate for '$ModuleName'" -ForegroundColor Green
+            }
             
             # Ensure certificate is trusted by installing it to Trusted Root store
             Write-Host "Ensuring certificate is trusted..." -ForegroundColor Yellow
@@ -496,12 +623,12 @@ function Set-PowerShellFilesSignature {
                     
                     # Create a new certificate
                     $certParams = @{
-                        Subject = $Config.Certificate.Subject
+                        Subject = $moduleSubject
                         Type = $Config.Certificate.Type
                         CertStoreLocation = $Config.Certificate.CertStoreLocation
                         HashAlgorithm = $Config.Certificate.HashAlgorithm
                         KeyUsage = $Config.Certificate.KeyUsage
-                        FriendlyName = $Config.Certificate.FriendlyName
+                        FriendlyName = $moduleFriendlyName
                         TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
                     }
                     
@@ -552,12 +679,12 @@ function Set-PowerShellFilesSignature {
                 
                 # Create a new certificate
                 $certParams = @{
-                    Subject = $Config.Certificate.Subject
+                    Subject = $moduleSubject
                     Type = $Config.Certificate.Type
                     CertStoreLocation = $Config.Certificate.CertStoreLocation
                     HashAlgorithm = $Config.Certificate.HashAlgorithm
                     KeyUsage = $Config.Certificate.KeyUsage
-                    FriendlyName = $Config.Certificate.FriendlyName
+                    FriendlyName = $moduleFriendlyName
                     TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
                 }
                 
@@ -618,12 +745,12 @@ function Set-PowerShellFilesSignature {
             # If export fails (due to strong protection), create a new exportable certificate for the package
             Write-Host "Creating exportable certificate for package inclusion..." -ForegroundColor Yellow
             $exportableCertParams = @{
-                Subject = $Config.Certificate.Subject + " (Exportable)"
+                Subject = $moduleSubject + " (Exportable)"
                 Type = $Config.Certificate.Type
                 CertStoreLocation = $Config.Certificate.CertStoreLocation
                 HashAlgorithm = $Config.Certificate.HashAlgorithm
                 KeyUsage = $Config.Certificate.KeyUsage
-                FriendlyName = $Config.Certificate.FriendlyName + " (Exportable)"
+                FriendlyName = $moduleFriendlyName + " (Exportable)"
                 TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
             }
             
@@ -779,5 +906,194 @@ function Publish-ModuleToRepository {
     }
 }
 
-# Export the main function
-Export-ModuleMember -Function Build-Module
+function Clear-ModuleBuilds {
+    <#
+    .SYNOPSIS
+        Comprehensive cleanup command for PowerShell Module Builder artifacts.
+    
+    .DESCRIPTION
+        Cleans up build directories, certificates, and other artifacts created by the PowerShell Module Builder.
+        Can clean up specific modules or all modules, with detailed size reporting and safety checks.
+    
+    .PARAMETER ModuleName
+        Name of the module to clean up. If not specified, cleans up all modules.
+    
+    .PARAMETER CleanupType
+        Type of cleanup to perform:
+        - BuildDirectories: Clean up build directories (default)
+        - Certificates: Clean up module-specific certificates
+        - All: Clean up both build directories and certificates
+    
+    .PARAMETER Force
+        Skip confirmation prompts and clean up automatically.
+    
+    .PARAMETER WhatIf
+        Show what would be cleaned up without actually doing it.
+    
+    .EXAMPLE
+        Clear-ModuleBuilds -ModuleName "MyModule"
+    
+    .EXAMPLE
+        Clear-ModuleBuilds -CleanupType All -Force
+    
+    .EXAMPLE
+        Clear-ModuleBuilds -WhatIf
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$ModuleName = "",
+        
+        [Parameter(Mandatory = $false)]
+        [ValidateSet("BuildDirectories", "Certificates", "All")]
+        [string]$CleanupType = "BuildDirectories",
+        
+        [Parameter(Mandatory = $false)]
+        [switch]$Force
+    )
+    
+    Write-Host "PowerShell Module Builder Cleanup" -ForegroundColor Green
+    Write-Host "=" * 40 -ForegroundColor Green
+    
+    $tempDir = $env:TEMP
+    $cleanedCount = 0
+    $cleanedSize = 0
+    
+    # Clean up build directories
+    if ($CleanupType -eq "BuildDirectories" -or $CleanupType -eq "All") {
+        Write-Host "`nCleaning up build directories..." -ForegroundColor Yellow
+        
+        if ([string]::IsNullOrEmpty($ModuleName)) {
+            $pattern = "*_ModuleBuilder_*"
+            $allBuildDirs = Get-ChildItem -Path $tempDir -Directory -Name $pattern -ErrorAction SilentlyContinue
+        }
+        else {
+            $pattern = "${ModuleName}_ModuleBuilder_*"
+            $allBuildDirs = Get-ChildItem -Path $tempDir -Directory -Name $pattern -ErrorAction SilentlyContinue
+        }
+        
+        if ($allBuildDirs.Count -eq 0) {
+            Write-Host "No build directories found to clean up." -ForegroundColor Green
+        }
+        else {
+            $totalSize = 0
+            $dirInfo = @()
+            
+            foreach ($dir in $allBuildDirs) {
+                $fullPath = Join-Path $tempDir $dir
+                $dirSize = (Get-ChildItem -Path $fullPath -Recurse -File | Measure-Object -Property Length -Sum).Sum
+                $totalSize += $dirSize
+                
+                $dirInfo += [PSCustomObject]@{
+                    Name = $dir
+                    Path = $fullPath
+                    SizeMB = [math]::Round($dirSize / 1MB, 2)
+                }
+            }
+            
+            $totalSizeMB = [math]::Round($totalSize / 1MB, 2)
+            
+            Write-Host "Found $($allBuildDirs.Count) build directories ($totalSizeMB MB total):" -ForegroundColor Yellow
+            foreach ($info in $dirInfo | Sort-Object SizeMB -Descending) {
+                Write-Host "  - $($info.Name) ($($info.SizeMB) MB)" -ForegroundColor Cyan
+            }
+            
+            if ($WhatIfPreference) {
+                Write-Host "`n[WHATIF] Would clean up $($allBuildDirs.Count) build directories ($totalSizeMB MB)" -ForegroundColor Yellow
+            }
+            else {
+                if (-not $Force) {
+                    $confirm = Read-Host "`nClean up all these build directories? (y/n)"
+                    if ($confirm -ne 'y' -and $confirm -ne 'Y') {
+                        Write-Host "Build directory cleanup cancelled." -ForegroundColor Yellow
+                    }
+                    else {
+                        $cleanupBuildDirs = $true
+                    }
+                }
+                else {
+                    $cleanupBuildDirs = $true
+                }
+                
+                if ($cleanupBuildDirs) {
+                    foreach ($info in $dirInfo) {
+                        if ($PSCmdlet.ShouldProcess($info.Name, "Remove build directory")) {
+                            try {
+                                Remove-Item -Path $info.Path -Recurse -Force
+                                Write-Host "✓ Cleaned up: $($info.Name) ($($info.SizeMB) MB)" -ForegroundColor Green
+                                $cleanedCount++
+                                $cleanedSize += $info.SizeMB
+                            }
+                            catch {
+                                Write-Warning "Failed to clean up $($info.Name): $($_.Exception.Message)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    # Clean up certificates
+    if ($CleanupType -eq "Certificates" -or $CleanupType -eq "All") {
+        Write-Host "`nCleaning up certificates..." -ForegroundColor Yellow
+        
+        $certStore = "Cert:\LocalMachine\My"
+        $certificates = Get-ChildItem $certStore -CodeSigningCert -ErrorAction SilentlyContinue | 
+                       Where-Object { $_.Subject -like "*Code Signing Cert*" -or $_.FriendlyName -like "*Code Signing*" }
+        
+        if ($certificates.Count -eq 0) {
+            Write-Host "No module-specific certificates found to clean up." -ForegroundColor Green
+        }
+        else {
+            Write-Host "Found $($certificates.Count) module-specific certificates:" -ForegroundColor Yellow
+            foreach ($cert in $certificates) {
+                Write-Host "  - $($cert.Subject) ($($cert.Thumbprint))" -ForegroundColor Cyan
+            }
+            
+            if ($WhatIfPreference) {
+                Write-Host "`n[WHATIF] Would clean up $($certificates.Count) certificates" -ForegroundColor Yellow
+            }
+            else {
+                if (-not $Force) {
+                    $confirm = Read-Host "`nClean up all these certificates? (y/n)"
+                    if ($confirm -ne 'y' -and $confirm -ne 'Y') {
+                        Write-Host "Certificate cleanup cancelled." -ForegroundColor Yellow
+                    }
+                    else {
+                        $cleanupCerts = $true
+                    }
+                }
+                else {
+                    $cleanupCerts = $true
+                }
+                
+                if ($cleanupCerts) {
+                    foreach ($cert in $certificates) {
+                        if ($PSCmdlet.ShouldProcess($cert.Subject, "Remove certificate")) {
+                            try {
+                                $cert | Remove-Item -Force
+                                Write-Host "✓ Cleaned up certificate: $($cert.Subject)" -ForegroundColor Green
+                                $cleanedCount++
+                            }
+                            catch {
+                                Write-Warning "Failed to clean up certificate $($cert.Subject): $($_.Exception.Message)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    if (-not $WhatIfPreference) {
+        Write-Host "`n" + "=" * 40 -ForegroundColor Green
+        Write-Host "Cleanup completed: $cleanedCount items removed" -ForegroundColor Green
+        if ($cleanedSize -gt 0) {
+            Write-Host "Space freed: $cleanedSize MB" -ForegroundColor Green
+        }
+    }
+}
+
+# Export the main functions
+Export-ModuleMember -Function Build-Module, Clear-ModuleBuilds
