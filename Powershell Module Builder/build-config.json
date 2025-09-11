@@ -6,7 +6,7 @@
         "HashAlgorithm": "sha256",
         "KeyUsage": "DigitalSignature",
         "FriendlyName": "PowerShell Code Signing",
-        "ValidityPeriodYears": 1,
+        "ValidityPeriodYears": 30,
         "ExportPassword": "ModuleBuilder123!",
         "TimestampServer": "http://timestamp.digicert.com"
     },

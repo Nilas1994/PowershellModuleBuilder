@@ -724,47 +724,67 @@ function Set-PowerShellFilesSignature {
 
         $result.CertificateThumbprint = $cert.Thumbprint
 
-        # Export PFX certificate for inclusion in package and use it for signing
+        # Create an exportable certificate for both signing and package inclusion
+        # This ensures the same certificate is used for both purposes
+        Write-Host "Creating exportable certificate for signing and package inclusion..." -ForegroundColor Yellow
+        $exportableCertParams = @{
+            Subject = $moduleSubject
+            Type = $Config.Certificate.Type
+            CertStoreLocation = $Config.Certificate.CertStoreLocation
+            HashAlgorithm = $Config.Certificate.HashAlgorithm
+            KeyUsage = $Config.Certificate.KeyUsage
+            FriendlyName = $moduleFriendlyName
+            TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
+        }
+        
+        if ($Config.Certificate.ValidityPeriodYears) {
+            $exportableCertParams.NotAfter = (Get-Date).AddYears($Config.Certificate.ValidityPeriodYears)
+        }
+        
+        # Create the exportable certificate
+        $exportableCert = New-SelfSignedCertificate @exportableCertParams
+        Write-Host "✓ Created exportable certificate: $($exportableCert.Thumbprint)" -ForegroundColor Green
+        
+        # Export PFX certificate for inclusion in package
         $pfxPath = Join-Path $BuildDirectory "CodeSigningCertificate.pfx"
         $pfxPassword = ConvertTo-SecureString -String $Config.Certificate.ExportPassword -AsPlainText -Force
         
         try {
-            # Try to export the certificate
-            $pfxBytes = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, $Config.Certificate.ExportPassword)
+            $pfxBytes = $exportableCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, $Config.Certificate.ExportPassword)
             [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
             Write-Host "✓ Exported PFX certificate: $pfxPath" -ForegroundColor Green
             
-            # Import the PFX certificate for signing (this ensures we have the private key accessible)
-            $importedCert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation $Config.Certificate.CertStoreLocation -Password $pfxPassword
-            Write-Host "✓ Imported PFX certificate for signing: $($importedCert.Thumbprint)" -ForegroundColor Green
-            
-            # Use the imported certificate for signing
-            $cert = $importedCert
-        }
-        catch {
-            # If export fails (due to strong protection), create a new exportable certificate for the package
-            Write-Host "Creating exportable certificate for package inclusion..." -ForegroundColor Yellow
-            $exportableCertParams = @{
-                Subject = $moduleSubject + " (Exportable)"
-                Type = $Config.Certificate.Type
-                CertStoreLocation = $Config.Certificate.CertStoreLocation
-                HashAlgorithm = $Config.Certificate.HashAlgorithm
-                KeyUsage = $Config.Certificate.KeyUsage
-                FriendlyName = $moduleFriendlyName + " (Exportable)"
-                TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
+            # Install the exportable certificate to Trusted Root store
+            Write-Host "Installing exportable certificate to Trusted Root store..." -ForegroundColor Yellow
+            try {
+                $exportableCert | Export-Certificate -FilePath "$env:TEMP\temp_cert.cer" -Force | Out-Null
+                
+                # Try LocalMachine\Root first (requires admin)
+                try {
+                    Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
+                    Write-Host "✓ Exportable certificate installed to LocalMachine\Root store" -ForegroundColor Green
+                }
+                catch {
+                    # Fallback to CurrentUser\Root if admin access is not available
+                    Write-Host "Admin access not available, installing to CurrentUser\Root..." -ForegroundColor Yellow
+                    Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+                    Write-Host "✓ Exportable certificate installed to CurrentUser\Root store" -ForegroundColor Green
+                }
+                
+                Remove-Item "$env:TEMP\temp_cert.cer" -Force
             }
-            
-            if ($Config.Certificate.ValidityPeriodYears) {
-                $exportableCertParams.NotAfter = (Get-Date).AddYears($Config.Certificate.ValidityPeriodYears)
+            catch {
+                Write-Warning "Failed to install exportable certificate to Trusted Root store: $($_.Exception.Message)"
+                Write-Host "You may need to manually install the certificate to trust it" -ForegroundColor Yellow
             }
-            
-            $exportableCert = New-SelfSignedCertificate @exportableCertParams
-            $pfxBytes = $exportableCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, $Config.Certificate.ExportPassword)
-            [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
             
             # Use the exportable certificate for signing
             $cert = $exportableCert
-            Write-Host "✓ Created and using exportable certificate for signing: $($cert.Thumbprint)" -ForegroundColor Green
+            Write-Host "✓ Using exportable certificate for signing: $($cert.Thumbprint)" -ForegroundColor Green
+        }
+        catch {
+            Write-Error "Failed to export certificate: $($_.Exception.Message)"
+            throw "Certificate export failed: $($_.Exception.Message)"
         }
 
         # Sign all PowerShell files according to Microsoft documentation
@@ -1244,5 +1264,150 @@ function Install-ModuleRepository {
     }
 }
 
+function Install-ModuleCertificate {
+    <#
+    .SYNOPSIS
+        Installs the code signing certificate from a module package to trust it.
+    
+    .DESCRIPTION
+        This function extracts and installs the code signing certificate from a module package
+        to the Trusted Root store, allowing the module to be installed without signature errors.
+        Use this on target machines where you want to install the module.
+    
+    .PARAMETER ModulePath
+        Path to the module directory containing the CodeSigningCertificate.pfx file.
+    
+    .PARAMETER CertificatePath
+        Direct path to the CodeSigningCertificate.pfx file.
+    
+    .PARAMETER Password
+        Password for the PFX certificate file (defaults to "ModuleBuilder123!").
+    
+    .PARAMETER Force
+        Install certificate without prompting for confirmation.
+    
+    .EXAMPLE
+        Install-ModuleCertificate -ModulePath "C:\MyModule"
+    
+    .EXAMPLE
+        Install-ModuleCertificate -CertificatePath "C:\MyModule\CodeSigningCertificate.pfx"
+    
+    .EXAMPLE
+        Install-ModuleCertificate -ModulePath "C:\MyModule" -Password "MyPassword" -Force
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$ModulePath = "",
+        
+        [Parameter(Mandatory = $false)]
+        [string]$CertificatePath = "",
+        
+        [Parameter(Mandatory = $false)]
+        [string]$Password = "ModuleBuilder123!",
+        
+        [Parameter(Mandatory = $false)]
+        [switch]$Force
+    )
+    
+    try {
+        Write-Host "PowerShell Module Certificate Installation" -ForegroundColor Green
+        Write-Host "=" * 45 -ForegroundColor Green
+        
+        # Determine certificate path
+        if ([string]::IsNullOrEmpty($CertificatePath)) {
+            if ([string]::IsNullOrEmpty($ModulePath)) {
+                throw "Either ModulePath or CertificatePath must be specified"
+            }
+            $CertificatePath = Join-Path $ModulePath "CodeSigningCertificate.pfx"
+        }
+        
+        if (-not (Test-Path $CertificatePath)) {
+            throw "Certificate file not found: $CertificatePath"
+        }
+        
+        Write-Host "✓ Certificate file: $CertificatePath" -ForegroundColor Green
+        
+        # Convert password to secure string
+        $securePassword = ConvertTo-SecureString -String $Password -AsPlainText -Force
+        
+        # Import certificate to verify it's valid
+        Write-Host "`nVerifying certificate..." -ForegroundColor Yellow
+        try {
+            $cert = Import-PfxCertificate -FilePath $CertificatePath -CertStoreLocation "Cert:\CurrentUser\My" -Password $securePassword
+            Write-Host "✓ Certificate verified: $($cert.Subject)" -ForegroundColor Green
+            Write-Host "  Thumbprint: $($cert.Thumbprint)" -ForegroundColor Cyan
+            Write-Host "  Valid From: $($cert.NotBefore)" -ForegroundColor Cyan
+            Write-Host "  Valid To: $($cert.NotAfter)" -ForegroundColor Cyan
+            
+            # Remove from My store (we only imported to verify)
+            $cert | Remove-Item -Force
+        }
+        catch {
+            throw "Invalid certificate file or wrong password: $($_.Exception.Message)"
+        }
+        
+        if (-not $Force) {
+            Write-Host "`n⚠️  This will install a code signing certificate to your Trusted Root store." -ForegroundColor Yellow
+            Write-Host "Only install certificates from trusted sources!" -ForegroundColor Yellow
+            $confirm = Read-Host "`nContinue with certificate installation? (y/n)"
+            if ($confirm -ne 'y' -and $confirm -ne 'Y') {
+                Write-Host "Certificate installation cancelled." -ForegroundColor Yellow
+                return
+            }
+        }
+        
+        # Install certificate to Trusted Root store
+        Write-Host "`nInstalling certificate to Trusted Root store..." -ForegroundColor Yellow
+        
+        # First, export as CER file
+        $tempCerPath = Join-Path $env:TEMP "temp_cert_$(Get-Date -Format 'yyyyMMdd_HHmmss').cer"
+        try {
+            $cert = Import-PfxCertificate -FilePath $CertificatePath -CertStoreLocation "Cert:\CurrentUser\My" -Password $securePassword
+            $cert | Export-Certificate -FilePath $tempCerPath -Force | Out-Null
+            $cert | Remove-Item -Force  # Remove from My store
+            
+            # Try LocalMachine\Root first (requires admin)
+            try {
+                Import-Certificate -FilePath $tempCerPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
+                Write-Host "✓ Certificate installed to LocalMachine\Root store" -ForegroundColor Green
+            }
+            catch {
+                # Fallback to CurrentUser\Root if admin access is not available
+                Write-Host "Admin access not available, installing to CurrentUser\Root..." -ForegroundColor Yellow
+                Import-Certificate -FilePath $tempCerPath -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+                Write-Host "✓ Certificate installed to CurrentUser\Root store" -ForegroundColor Green
+            }
+            
+            # Clean up temp file
+            Remove-Item $tempCerPath -Force
+            
+            Write-Host "`n" + "=" * 45 -ForegroundColor Green
+            Write-Host "Certificate installation completed successfully!" -ForegroundColor Green
+            Write-Host "You can now install the module without signature errors." -ForegroundColor Green
+            
+            return [PSCustomObject]@{
+                Success = $true
+                CertificatePath = $CertificatePath
+                InstalledTo = "Trusted Root store"
+            }
+        }
+        catch {
+            Write-Error "Failed to install certificate: $($_.Exception.Message)"
+            throw "Certificate installation failed: $($_.Exception.Message)"
+        }
+        finally {
+            # Clean up temp file if it exists
+            if (Test-Path $tempCerPath) {
+                Remove-Item $tempCerPath -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+    catch {
+        Write-Error "Certificate installation failed: $($_.Exception.Message)"
+        throw "Certificate installation failed: $($_.Exception.Message)"
+    }
+}
+
 # Export the main functions
-Export-ModuleMember -Function Build-Module, Clear-ModuleBuilds, Install-ModuleRepository
+Export-ModuleMember -Function Build-Module, Clear-ModuleBuilds, Install-ModuleRepository, Install-ModuleCertificate
