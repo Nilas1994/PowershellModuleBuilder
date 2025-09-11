@@ -1095,5 +1095,154 @@ function Clear-ModuleBuilds {
     }
 }
 
+function Install-ModuleRepository {
+    <#
+    .SYNOPSIS
+        Creates and sets up a local PowerShell repository for module installation.
+    
+    .DESCRIPTION
+        This function only creates and configures the local PowerShell repository without
+        building or publishing any modules. Useful when you need to install modules that
+        have already been built and published elsewhere.
+    
+    .PARAMETER RepositoryName
+        Name of the local repository (defaults to "LocalPowerShellRepo_<username>" for multi-user support).
+    
+    .PARAMETER RepositoryPath
+        Path where the repository will be created (defaults to user profile).
+    
+    .PARAMETER Force
+        Overwrite existing repository if it already exists.
+    
+    .EXAMPLE
+        Install-ModuleRepository
+    
+    .EXAMPLE
+        Install-ModuleRepository -RepositoryName "MyCustomRepo" -RepositoryPath "C:\MyRepos"
+    
+    .EXAMPLE
+        Install-ModuleRepository -Force
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $false)]
+        [string]$RepositoryName = "",
+        
+        [Parameter(Mandatory = $false)]
+        [string]$RepositoryPath = "",
+        
+        [Parameter(Mandatory = $false)]
+        [switch]$Force
+    )
+    
+    try {
+        Write-Host "PowerShell Module Repository Setup" -ForegroundColor Green
+        Write-Host "=" * 40 -ForegroundColor Green
+        
+        # Set default repository name if not provided
+        if ([string]::IsNullOrEmpty($RepositoryName)) {
+            $username = $env:USERNAME
+            $RepositoryName = "LocalPowerShellRepo_$username"
+        }
+        
+        # Set default repository path if not provided
+        if ([string]::IsNullOrEmpty($RepositoryPath)) {
+            $userProfile = [System.Environment]::GetFolderPath('UserProfile')
+            $RepositoryPath = Join-Path $userProfile "PowerShellLocalRepo_$username"
+        }
+        
+        Write-Host "✓ Repository name: $RepositoryName" -ForegroundColor Green
+        Write-Host "✓ Repository path: $RepositoryPath" -ForegroundColor Green
+        
+        # Check if repository already exists
+        $existingRepo = Get-PSRepository -Name $RepositoryName -ErrorAction SilentlyContinue
+        if ($existingRepo) {
+            if ($Force) {
+                Write-Host "`nRemoving existing repository due to -Force parameter..." -ForegroundColor Yellow
+                Unregister-PSRepository -Name $RepositoryName -ErrorAction SilentlyContinue
+            }
+            else {
+                Write-Host "`n⚠️  Repository '$RepositoryName' already exists" -ForegroundColor Yellow
+                Write-Host "Current settings:" -ForegroundColor Cyan
+                Write-Host "  Source Location: $($existingRepo.SourceLocation)" -ForegroundColor Cyan
+                Write-Host "  Publish Location: $($existingRepo.PublishLocation)" -ForegroundColor Cyan
+                Write-Host "  Installation Policy: $($existingRepo.InstallationPolicy)" -ForegroundColor Cyan
+                
+                $overwrite = Read-Host "`nOverwrite existing repository? (y/n)"
+                if ($overwrite -ne 'y' -and $overwrite -ne 'Y') {
+                    Write-Host "Repository setup cancelled." -ForegroundColor Yellow
+                    return
+                }
+                
+                Unregister-PSRepository -Name $RepositoryName -ErrorAction SilentlyContinue
+            }
+        }
+        
+        # Create repository directory
+        Write-Host "`nCreating repository directory..." -ForegroundColor Yellow
+        if (Test-Path $RepositoryPath) {
+            if ($Force) {
+                Write-Host "Repository directory exists. Removing due to -Force parameter..." -ForegroundColor Yellow
+                Remove-Item $RepositoryPath -Recurse -Force
+            }
+            else {
+                Write-Host "Repository directory already exists: $RepositoryPath" -ForegroundColor Yellow
+            }
+        }
+        
+        if (-not (Test-Path $RepositoryPath)) {
+            New-Item -Path $RepositoryPath -ItemType Directory -Force | Out-Null
+            Write-Host "✓ Repository directory created: $RepositoryPath" -ForegroundColor Green
+        }
+        else {
+            Write-Host "✓ Using existing repository directory: $RepositoryPath" -ForegroundColor Green
+        }
+        
+        # Register repository
+        Write-Host "`nRegistering repository..." -ForegroundColor Yellow
+        Register-PSRepository -Name $RepositoryName -SourceLocation $RepositoryPath -PublishLocation $RepositoryPath -InstallationPolicy Trusted
+        Write-Host "✓ Repository registered: $RepositoryName" -ForegroundColor Green
+        
+        # Verify repository
+        Write-Host "`nVerifying repository..." -ForegroundColor Yellow
+        $repo = Get-PSRepository -Name $RepositoryName
+        Write-Host "✓ Repository verified:" -ForegroundColor Green
+        Write-Host "  Name: $($repo.Name)" -ForegroundColor Cyan
+        Write-Host "  Source Location: $($repo.SourceLocation)" -ForegroundColor Cyan
+        Write-Host "  Publish Location: $($repo.PublishLocation)" -ForegroundColor Cyan
+        Write-Host "  Installation Policy: $($repo.InstallationPolicy)" -ForegroundColor Cyan
+        
+        Write-Host "`n" + "=" * 40 -ForegroundColor Green
+        Write-Host "Repository setup completed successfully!" -ForegroundColor Green
+        
+        # Show usage instructions
+        Write-Host "`nUsage Instructions:" -ForegroundColor Yellow
+        Write-Host "  To install a module from this repository:" -ForegroundColor Cyan
+        Write-Host "    Install-Module -Name <ModuleName> -Repository $RepositoryName" -ForegroundColor White
+        Write-Host "  To publish a module to this repository:" -ForegroundColor Cyan
+        Write-Host "    Publish-Module -Path <ModulePath> -Repository $RepositoryName" -ForegroundColor White
+        Write-Host "  To list available modules:" -ForegroundColor Cyan
+        Write-Host "    Find-Module -Repository $RepositoryName" -ForegroundColor White
+        
+        # Interactive option
+        Write-Host "`nInteractive Options:" -ForegroundColor Yellow
+        $openRepo = Read-Host "Open repository directory? (y/n)"
+        if ($openRepo -eq 'y' -or $openRepo -eq 'Y') {
+            Start-Process "explorer.exe" -ArgumentList $RepositoryPath
+        }
+        
+        return [PSCustomObject]@{
+            Success = $true
+            RepositoryName = $RepositoryName
+            RepositoryPath = $RepositoryPath
+            InstallationPolicy = "Trusted"
+        }
+    }
+    catch {
+        Write-Error "Repository setup failed: $($_.Exception.Message)"
+        throw "Repository setup failed: $($_.Exception.Message)"
+    }
+}
+
 # Export the main functions
-Export-ModuleMember -Function Build-Module, Clear-ModuleBuilds
+Export-ModuleMember -Function Build-Module, Clear-ModuleBuilds, Install-ModuleRepository
