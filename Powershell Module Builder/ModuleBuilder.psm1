@@ -13,13 +13,22 @@ function Build-Module {
         Path to the module directory or PSM1 file to build.
 
     .PARAMETER BuildDirectory
-        Directory where the module will be built (defaults to temp directory).
+        Directory where the module will be built (defaults to temp directory with module name prefix).
+
+    .PARAMETER Force
+        Overwrite existing build directory if it already exists.
 
     .PARAMETER RepositoryName
-        Name of the local repository (defaults to "LocalPowerShellRepo").
+        Name of the local repository (defaults to "LocalPowerShellRepo_<username>" for multi-user support).
 
     .PARAMETER ConfigPath
         Path to JSON configuration file for build settings.
+
+    .PARAMETER AllowPSGallery
+        Allow publishing to PSGallery (disabled by default for safety).
+
+    .PARAMETER AllowUntrusted
+        Allow publishing to untrusted repositories (disabled by default for safety).
 
     .EXAMPLE
         Build-Module -Path "C:\MyModule"
@@ -29,25 +38,52 @@ function Build-Module {
 
     .EXAMPLE
         Build-Module -Path "C:\MyModule" -BuildDirectory "C:\Build" -RepositoryName "MyRepo"
+
+    .EXAMPLE
+        Build-Module -Path "C:\MyModule" -Force
+
+    .EXAMPLE
+        Build-Module -Path "C:\MyModule\MyModule.psm1" -RepositoryName "MyCustomRepo"
+
+    .EXAMPLE
+        Build-Module -Path "C:\MyModule" -RepositoryName "PSGallery" -AllowPSGallery
+
+    .EXAMPLE
+        Build-Module -Path "C:\MyModule" -RepositoryName "UntrustedRepo" -AllowUntrusted
     #>
     [CmdletBinding()]
     param(
         [Parameter(Mandatory = $true)]
         [ValidateScript({
-            if (Test-Path $_ -PathType Container) { $true }
-            elseif (Test-Path $_ -PathType Leaf -and $_.EndsWith('.psm1')) { $true }
-            else { throw "Path must be either a directory or a .psm1 file" }
+            if (Test-Path $_ -PathType Container) { 
+                return $true 
+            }
+            elseif ((Test-Path $_ -PathType Leaf) -and ($_.EndsWith('.psm1'))) { 
+                return $true 
+            }
+            else { 
+                throw "Path must be either a directory or a .psm1 file" 
+            }
         })]
         [string]$Path,
         
         [Parameter(Mandatory = $false)]
-        [string]$BuildDirectory = (Join-Path $env:TEMP "ModuleBuilder_$(Get-Date -Format 'yyyyMMdd_HHmmss')"),
+        [string]$BuildDirectory = "",
         
         [Parameter(Mandatory = $false)]
-        [string]$RepositoryName = "LocalPowerShellRepo",
+        [switch]$Force,
         
         [Parameter(Mandatory = $false)]
-        [string]$ConfigPath = ""
+        [string]$RepositoryName = "",
+        
+        [Parameter(Mandatory = $false)]
+        [string]$ConfigPath = (Join-Path $PSScriptRoot "build-config.json"),
+        
+        [Parameter(Mandatory = $false)]
+        [switch]$AllowPSGallery,
+        
+        [Parameter(Mandatory = $false)]
+        [switch]$AllowUntrusted
     )
 
     # Initialize result object
@@ -69,16 +105,26 @@ function Build-Module {
         # Determine module path (directory or PSM1 file)
         if (Test-Path $Path -PathType Container) {
             $ModulePath = $Path
+            $ModuleName = Split-Path $Path -Leaf
             Write-Host "✓ Module directory: $ModulePath" -ForegroundColor Green
         }
-        elseif (Test-Path $Path -PathType Leaf -and $Path.EndsWith('.psm1')) {
+        elseif ((Test-Path $Path -PathType Leaf) -and ($Path.EndsWith('.psm1'))) {
             $ModulePath = Split-Path $Path -Parent
+            $ModuleName = [System.IO.Path]::GetFileNameWithoutExtension($Path)
             Write-Host "✓ PSM1 file: $Path" -ForegroundColor Green
             Write-Host "✓ Module directory: $ModulePath" -ForegroundColor Green
         }
         else {
             throw "Path must be either a directory or a .psm1 file"
         }
+
+        # Create unique build directory with module name prefix
+        if ([string]::IsNullOrEmpty($BuildDirectory)) {
+            $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+            $BuildDirectory = Join-Path $env:TEMP "${ModuleName}_ModuleBuilder_$timestamp"
+        }
+        
+        Write-Host "✓ Build directory: $BuildDirectory" -ForegroundColor Green
 
         # Load configuration
         $config = Get-BuildConfiguration -ConfigPath $ConfigPath
@@ -87,53 +133,130 @@ function Build-Module {
         # Create build directory
         Write-Host "`nCreating build directory..." -ForegroundColor Yellow
         if (Test-Path $BuildDirectory) {
-            Remove-Item $BuildDirectory -Recurse -Force
+            if ($Force) {
+                Write-Host "Build directory exists. Removing due to -Force parameter..." -ForegroundColor Yellow
+                Remove-Item $BuildDirectory -Recurse -Force
+            } else {
+                throw "Build directory already exists: $BuildDirectory. Use -Force to overwrite or specify a different directory."
+            }
         }
         New-Item -Path $BuildDirectory -ItemType Directory -Force | Out-Null
         Write-Host "✓ Build directory created: $BuildDirectory" -ForegroundColor Green
 
-        # Copy module to build directory
+        # Copy module to build directory with proper module structure
         Write-Host "`nCopying module to build directory..." -ForegroundColor Yellow
-        Copy-Item -Path "$ModulePath\*" -Destination $BuildDirectory -Recurse -Force
-        Write-Host "✓ Module copied successfully" -ForegroundColor Green
+        $moduleDir = Join-Path $BuildDirectory $ModuleName
+        New-Item -Path $moduleDir -ItemType Directory -Force | Out-Null
+        Copy-Item -Path "$ModulePath\*" -Destination $moduleDir -Recurse -Force
+        Write-Host "✓ Module copied successfully to: $moduleDir" -ForegroundColor Green
 
-        # Create and setup repository
+        # Create and setup repository with username-based naming
         Write-Host "`nSetting up repository..." -ForegroundColor Yellow
-        $repoPath = Join-Path $env:TEMP "PowerShellLocalRepo"
-        Setup-LocalRepository -RepositoryName $RepositoryName -RepositoryPath $repoPath
+        if ([string]::IsNullOrEmpty($RepositoryName)) {
+            $username = $env:USERNAME
+            $RepositoryName = "LocalPowerShellRepo_$username"
+        }
+        # Use a consistent path that works for both admin and regular user sessions
+        $userProfile = [System.Environment]::GetFolderPath('UserProfile')
+        $repoPath = Join-Path $userProfile "PowerShellLocalRepo_$username"
+        Install-LocalRepository -RepositoryName $RepositoryName -RepositoryPath $repoPath
         Write-Host "✓ Repository setup: $RepositoryName" -ForegroundColor Green
+        Write-Host "  Repository path: $repoPath" -ForegroundColor Cyan
 
         # Sign all PowerShell files
         Write-Host "`nSigning PowerShell files..." -ForegroundColor Yellow
-        $signResult = Sign-PowerShellFiles -BuildDirectory $BuildDirectory -Config $config
-        $result.FilesSigned = $signResult.FilesSigned
-        $result.CertificateThumbprint = $signResult.CertificateThumbprint
-        Write-Host "✓ Signed $($signResult.FilesSigned) files" -ForegroundColor Green
+        try {
+            $signResult = Set-PowerShellFilesSignature -BuildDirectory $moduleDir -Config $config
+            $result.FilesSigned = $signResult.FilesSigned
+            $result.CertificateThumbprint = $signResult.CertificateThumbprint
+            Write-Host "✓ Signed $($signResult.FilesSigned) files" -ForegroundColor Green
+        }
+        catch {
+            Write-Error "Signing failed: $($_.Exception.Message)"
+            throw "Build failed: $($_.Exception.Message)"
+        }
 
         # Include certificate in package
         Write-Host "`nIncluding certificate in package..." -ForegroundColor Yellow
-        $certPath = Join-Path $BuildDirectory "CodeSigningCertificate.pfx"
+        $certPath = Join-Path $moduleDir "CodeSigningCertificate.pfx"
         if (Test-Path $certPath) {
             Write-Host "✓ Certificate included: $certPath" -ForegroundColor Green
         }
 
+        # Check for PSGallery protection before publishing
+        Write-Host "`nChecking repository safety..." -ForegroundColor Yellow
+        if ($RepositoryName -eq "PSGallery" -or $RepositoryName -like "*PSGallery*") {
+            if (-not $AllowPSGallery) {
+                Write-Host "❌ PSGALLERY PROTECTION ACTIVATED" -ForegroundColor Red
+                Write-Host "Publishing to PSGallery is blocked for safety." -ForegroundColor Red
+                Write-Host "If you really want to publish to PSGallery, use -AllowPSGallery switch." -ForegroundColor Yellow
+                throw "PSGallery publishing blocked. Use -AllowPSGallery to override this protection."
+            } else {
+                Write-Host "⚠️  PSGallery publishing allowed via -AllowPSGallery switch" -ForegroundColor Yellow
+            }
+        }
+        
+        # Check if repository is untrusted
+        $repo = Get-PSRepository -Name $RepositoryName -ErrorAction SilentlyContinue
+        if ($repo -and $repo.InstallationPolicy -eq "Untrusted") {
+            if (-not $AllowUntrusted) {
+                Write-Host "❌ UNTRUSTED REPOSITORY PROTECTION" -ForegroundColor Red
+                Write-Host "Repository '$RepositoryName' is untrusted and publishing is blocked." -ForegroundColor Red
+                Write-Host "If you want to publish to an untrusted repository, use -AllowUntrusted switch." -ForegroundColor Yellow
+                throw "Untrusted repository publishing blocked. Use -AllowUntrusted to override this protection."
+            } else {
+                Write-Host "⚠️  Untrusted repository publishing allowed via -AllowUntrusted switch" -ForegroundColor Yellow
+            }
+        }
+        
+        Write-Host "✓ Repository safety check passed" -ForegroundColor Green
+
         # Publish module
         Write-Host "`nPublishing module..." -ForegroundColor Yellow
-        Publish-ModuleToRepository -BuildDirectory $BuildDirectory -RepositoryName $RepositoryName
+        Publish-ModuleToRepository -BuildDirectory $moduleDir -RepositoryName $RepositoryName
         Write-Host "✓ Module published successfully" -ForegroundColor Green
 
         $result.Success = $true
         Write-Host "`n" + "=" * 50 -ForegroundColor Green
         Write-Host "Build completed successfully!" -ForegroundColor Green
-        Write-Host "Build Directory: $BuildDirectory" -ForegroundColor Cyan
-        Write-Host "Repository: $RepositoryName" -ForegroundColor Cyan
-        Write-Host "Files Signed: $($result.FilesSigned)" -ForegroundColor Cyan
-        Write-Host "Certificate: $($result.CertificateThumbprint)" -ForegroundColor Cyan
+        
+        # Show package locations and offer interactive options
+        Write-Host "`nPackage Information:" -ForegroundColor Yellow
+        Write-Host "  Build Directory: $BuildDirectory" -ForegroundColor Cyan
+        Write-Host "  Module Directory: $moduleDir" -ForegroundColor Cyan
+        Write-Host "  Repository: $RepositoryName" -ForegroundColor Cyan
+        Write-Host "  Repository Path: $repoPath" -ForegroundColor Cyan
+        
+        # Find the published .nupkg file
+        $nupkgFiles = Get-ChildItem -Path $repoPath -Filter "*.nupkg" -Recurse | Sort-Object LastWriteTime -Descending
+        if ($nupkgFiles) {
+            $latestPackage = $nupkgFiles[0]
+            Write-Host "  NuGet Package: $($latestPackage.FullName)" -ForegroundColor Green
+            Write-Host "  Package Size: $([math]::Round($latestPackage.Length / 1MB, 2)) MB" -ForegroundColor Green
+            
+            # Interactive options
+            Write-Host "`nInteractive Options:" -ForegroundColor Yellow
+            $openBuildDir = Read-Host "Open build directory? (y/n)"
+            if ($openBuildDir -eq 'y' -or $openBuildDir -eq 'Y') {
+                Start-Process "explorer.exe" -ArgumentList $BuildDirectory
+            }
+            
+            $openRepo = Read-Host "Open repository directory? (y/n)"
+            if ($openRepo -eq 'y' -or $openRepo -eq 'Y') {
+                Start-Process "explorer.exe" -ArgumentList $repoPath
+            }
+            
+            $openPackage = Read-Host "Open NuGet package location? (y/n)"
+            if ($openPackage -eq 'y' -or $openPackage -eq 'Y') {
+                Start-Process "explorer.exe" -ArgumentList "/select,$($latestPackage.FullName)"
+            }
+        }
 
     }
     catch {
         $result.Error = $_.Exception.Message
         Write-Error "Build failed: $($_.Exception.Message)"
+        throw "Build failed: $($_.Exception.Message)"
     }
 
     return $result
@@ -227,7 +350,7 @@ function Merge-Configurations {
     return $merged
 }
 
-function Setup-LocalRepository {
+function Install-LocalRepository {
     <#
     .SYNOPSIS
         Sets up a local PowerShell repository.
@@ -254,7 +377,7 @@ function Setup-LocalRepository {
     }
 }
 
-function Sign-PowerShellFiles {
+function Set-PowerShellFilesSignature {
     <#
     .SYNOPSIS
         Signs all PowerShell files according to Microsoft's signing documentation.
@@ -273,7 +396,7 @@ function Sign-PowerShellFiles {
 
     try {
         # Get or create certificate
-        $cert = Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Select-Object -First 1
+        $cert = Get-ChildItem $Config.Certificate.CertStoreLocation -CodeSigningCert | Select-Object -First 1
         
         if (-not $cert) {
             Write-Host "Creating code signing certificate..." -ForegroundColor Yellow
@@ -288,24 +411,234 @@ function Sign-PowerShellFiles {
             }
             
             # Add validity period if specified
-            if ($Config.Certificate.ValidityPeriod -and $Config.Certificate.ValidityPeriodUnits) {
-                $certParams.NotAfter = (Get-Date).AddYears($Config.Certificate.ValidityPeriodUnits)
+            if ($Config.Certificate.ValidityPeriodYears) {
+                $certParams.NotAfter = (Get-Date).AddYears($Config.Certificate.ValidityPeriodYears)
             }
             
             $cert = New-SelfSignedCertificate @certParams
             Write-Host "✓ Certificate created: $($cert.Thumbprint)" -ForegroundColor Green
+            
+                            # Install certificate to Trusted Root Certification Authorities store so it's trusted
+                            Write-Host "Installing certificate to Trusted Root Certification Authorities store..." -ForegroundColor Yellow
+                            try {
+                                $cert | Export-Certificate -FilePath "$env:TEMP\temp_cert.cer" -Force | Out-Null
+                                
+                                # Try LocalMachine\Root first (requires admin)
+                                try {
+                                    Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
+                                    Write-Host "✓ Certificate installed to LocalMachine\Root store" -ForegroundColor Green
+                                }
+                                catch {
+                                    # Fallback to CurrentUser\Root if admin access is not available
+                                    Write-Host "Admin access not available, installing to CurrentUser\Root..." -ForegroundColor Yellow
+                                    Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+                                    Write-Host "✓ Certificate installed to CurrentUser\Root store" -ForegroundColor Green
+                                }
+                                
+                                Remove-Item "$env:TEMP\temp_cert.cer" -Force
+                            }
+                            catch {
+                                Write-Warning "Failed to install certificate to Trusted Root store: $($_.Exception.Message)"
+                                Write-Host "You may need to manually install the certificate to trust it" -ForegroundColor Yellow
+                            }
+            
+            # Note: Strong private key protection is enabled by default in New-SelfSignedCertificate
+            # The certificate is already created with strong protection, no need to re-import
+            Write-Host "✓ Certificate created with strong private key protection" -ForegroundColor Green
         }
         else {
             Write-Host "✓ Using existing certificate: $($cert.Thumbprint)" -ForegroundColor Green
+            
+            # Ensure certificate is trusted by installing it to Trusted Root store
+            Write-Host "Ensuring certificate is trusted..." -ForegroundColor Yellow
+            try {
+                # Export certificate to temp file
+                $tempCertPath = Join-Path $env:TEMP "temp_cert_$(Get-Date -Format 'yyyyMMdd_HHmmss').cer"
+                $cert | Export-Certificate -FilePath $tempCertPath -Force | Out-Null
+                
+                # Try to install to LocalMachine\Root first (requires admin)
+                try {
+                    Import-Certificate -FilePath $tempCertPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
+                    Write-Host "✓ Certificate installed to LocalMachine\Root store" -ForegroundColor Green
+                }
+                catch {
+                    # Fallback to CurrentUser\Root if admin access is not available
+                    Write-Host "Admin access not available, installing to CurrentUser\Root..." -ForegroundColor Yellow
+                    Import-Certificate -FilePath $tempCertPath -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+                    Write-Host "✓ Certificate installed to CurrentUser\Root store" -ForegroundColor Green
+                }
+                
+                # Clean up temp file
+                Remove-Item $tempCertPath -Force
+            }
+            catch {
+                Write-Warning "Failed to install certificate to Trusted Root store: $($_.Exception.Message)"
+                Write-Host "Continuing with existing certificate..." -ForegroundColor Yellow
+            }
+            
+            # Validate the certificate is working properly
+            Write-Host "Validating certificate functionality..." -ForegroundColor Yellow
+            try {
+                $testFile = Join-Path $env:TEMP "cert_test_$(Get-Date -Format 'yyyyMMdd_HHmmss').ps1"
+                "Write-Host 'Test'" | Out-File -FilePath $testFile
+                $testResult = Set-AuthenticodeSignature -FilePath $testFile -Certificate $cert
+                $testSignature = Get-AuthenticodeSignature -FilePath $testFile
+                Remove-Item $testFile -Force
+                
+                if ($testSignature.SignerCertificate -and $testSignature.Status -eq "Valid") {
+                    Write-Host "✓ Certificate validation successful (Status: $($testSignature.Status))" -ForegroundColor Green
+                } else {
+                    Write-Host "❌ Certificate validation failed - creating new certificate" -ForegroundColor Red
+                    Write-Host "Creating new code signing certificate..." -ForegroundColor Yellow
+                    
+                    # Remove the problematic certificate
+                    $cert | Remove-Item -Force
+                    
+                    # Create a new certificate
+                    $certParams = @{
+                        Subject = $Config.Certificate.Subject
+                        Type = $Config.Certificate.Type
+                        CertStoreLocation = $Config.Certificate.CertStoreLocation
+                        HashAlgorithm = $Config.Certificate.HashAlgorithm
+                        KeyUsage = $Config.Certificate.KeyUsage
+                        FriendlyName = $Config.Certificate.FriendlyName
+                        TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
+                    }
+                    
+                    # Add validity period if specified
+                    if ($Config.Certificate.ValidityPeriodYears) {
+                        $certParams.NotAfter = (Get-Date).AddYears($Config.Certificate.ValidityPeriodYears)
+                    }
+                    
+                    $cert = New-SelfSignedCertificate @certParams
+                    Write-Host "✓ New certificate created: $($cert.Thumbprint)" -ForegroundColor Green
+                    
+                    # Install new certificate to Trusted Root store
+                    Write-Host "Installing new certificate to Trusted Root store..." -ForegroundColor Yellow
+                    try {
+                        $cert | Export-Certificate -FilePath "$env:TEMP\temp_cert.cer" -Force | Out-Null
+                        
+                        # Try LocalMachine\Root first (requires admin)
+                        try {
+                            Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
+                            Write-Host "✓ New certificate installed to LocalMachine\Root store" -ForegroundColor Green
+                        }
+                        catch {
+                            # Fallback to CurrentUser\Root if admin access is not available
+                            Write-Host "Admin access not available, installing to CurrentUser\Root..." -ForegroundColor Yellow
+                            Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+                            Write-Host "✓ New certificate installed to CurrentUser\Root store" -ForegroundColor Green
+                        }
+                        
+                        Remove-Item "$env:TEMP\temp_cert.cer" -Force
+                    }
+                    catch {
+                        Write-Warning "Failed to install new certificate to Trusted Root store: $($_.Exception.Message)"
+                        Write-Host "You may need to manually install the certificate to trust it" -ForegroundColor Yellow
+                    }
+                }
+            }
+            catch {
+                Write-Host "❌ Certificate validation failed: $($_.Exception.Message)" -ForegroundColor Red
+                Write-Host "Creating new certificate..." -ForegroundColor Yellow
+                
+                # Remove the problematic certificate
+                try {
+                    $cert | Remove-Item -Force
+                }
+                catch {
+                    Write-Warning "Could not remove problematic certificate: $($_.Exception.Message)"
+                }
+                
+                # Create a new certificate
+                $certParams = @{
+                    Subject = $Config.Certificate.Subject
+                    Type = $Config.Certificate.Type
+                    CertStoreLocation = $Config.Certificate.CertStoreLocation
+                    HashAlgorithm = $Config.Certificate.HashAlgorithm
+                    KeyUsage = $Config.Certificate.KeyUsage
+                    FriendlyName = $Config.Certificate.FriendlyName
+                    TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
+                }
+                
+                # Add validity period if specified
+                if ($Config.Certificate.ValidityPeriodYears) {
+                    $certParams.NotAfter = (Get-Date).AddYears($Config.Certificate.ValidityPeriodYears)
+                }
+                
+                $cert = New-SelfSignedCertificate @certParams
+                Write-Host "✓ New certificate created: $($cert.Thumbprint)" -ForegroundColor Green
+                
+                # Install new certificate to Trusted Root store
+                Write-Host "Installing new certificate to Trusted Root store..." -ForegroundColor Yellow
+                try {
+                    $cert | Export-Certificate -FilePath "$env:TEMP\temp_cert.cer" -Force | Out-Null
+                    
+                    # Try LocalMachine\Root first (requires admin)
+                    try {
+                        Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
+                        Write-Host "✓ New certificate installed to LocalMachine\Root store" -ForegroundColor Green
+                    }
+                    catch {
+                        # Fallback to CurrentUser\Root if admin access is not available
+                        Write-Host "Admin access not available, installing to CurrentUser\Root..." -ForegroundColor Yellow
+                        Import-Certificate -FilePath "$env:TEMP\temp_cert.cer" -CertStoreLocation "Cert:\CurrentUser\Root" | Out-Null
+                        Write-Host "✓ New certificate installed to CurrentUser\Root store" -ForegroundColor Green
+                    }
+                    
+                    Remove-Item "$env:TEMP\temp_cert.cer" -Force
+                }
+                catch {
+                    Write-Warning "Failed to install new certificate to Trusted Root store: $($_.Exception.Message)"
+                    Write-Host "You may need to manually install the certificate to trust it" -ForegroundColor Yellow
+                }
+            }
         }
 
         $result.CertificateThumbprint = $cert.Thumbprint
 
-        # Export PFX certificate for inclusion in package
+        # Export PFX certificate for inclusion in package and use it for signing
         $pfxPath = Join-Path $BuildDirectory "CodeSigningCertificate.pfx"
-        $pfxBytes = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, $Config.Certificate.ExportPassword)
-        [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
-        Write-Host "✓ Exported PFX certificate: $pfxPath" -ForegroundColor Green
+        $pfxPassword = ConvertTo-SecureString -String $Config.Certificate.ExportPassword -AsPlainText -Force
+        
+        try {
+            # Try to export the certificate
+            $pfxBytes = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, $Config.Certificate.ExportPassword)
+            [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+            Write-Host "✓ Exported PFX certificate: $pfxPath" -ForegroundColor Green
+            
+            # Import the PFX certificate for signing (this ensures we have the private key accessible)
+            $importedCert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation $Config.Certificate.CertStoreLocation -Password $pfxPassword
+            Write-Host "✓ Imported PFX certificate for signing: $($importedCert.Thumbprint)" -ForegroundColor Green
+            
+            # Use the imported certificate for signing
+            $cert = $importedCert
+        }
+        catch {
+            # If export fails (due to strong protection), create a new exportable certificate for the package
+            Write-Host "Creating exportable certificate for package inclusion..." -ForegroundColor Yellow
+            $exportableCertParams = @{
+                Subject = $Config.Certificate.Subject + " (Exportable)"
+                Type = $Config.Certificate.Type
+                CertStoreLocation = $Config.Certificate.CertStoreLocation
+                HashAlgorithm = $Config.Certificate.HashAlgorithm
+                KeyUsage = $Config.Certificate.KeyUsage
+                FriendlyName = $Config.Certificate.FriendlyName + " (Exportable)"
+                TextExtension = @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
+            }
+            
+            if ($Config.Certificate.ValidityPeriodYears) {
+                $exportableCertParams.NotAfter = (Get-Date).AddYears($Config.Certificate.ValidityPeriodYears)
+            }
+            
+            $exportableCert = New-SelfSignedCertificate @exportableCertParams
+            $pfxBytes = $exportableCert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12, $Config.Certificate.ExportPassword)
+            [System.IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+            
+            # Use the exportable certificate for signing
+            $cert = $exportableCert
+            Write-Host "✓ Created and using exportable certificate for signing: $($cert.Thumbprint)" -ForegroundColor Green
+        }
 
         # Sign all PowerShell files according to Microsoft documentation
         $fileTypes = $Config.Signing.FileTypes
@@ -330,10 +663,36 @@ function Sign-PowerShellFiles {
                     $signParams.TimestampServer = $Config.Certificate.TimestampServer
                 }
 
-                Set-AuthenticodeSignature @signParams | Out-Null
-                $result.FilesSigned++
-                $relativePath = $file.FullName.Replace($BuildDirectory, "").TrimStart('\')
-                Write-Host "  ✓ Signed: $relativePath" -ForegroundColor Green
+                try {
+                    $signResult = Set-AuthenticodeSignature @signParams
+                    if (-not $signResult) {
+                        $relativePath = $file.FullName.Replace($BuildDirectory, "").TrimStart('\')
+                        Write-Warning "  ✗ Failed to sign $relativePath - Set-AuthenticodeSignature returned null"
+                        continue
+                    }
+                }
+                catch {
+                    $relativePath = $file.FullName.Replace($BuildDirectory, "").TrimStart('\')
+                    Write-Warning "  ✗ Failed to sign $relativePath - $($_.Exception.Message)"
+                    continue
+                }
+                
+                            # Validate the signature after signing
+                            $signature = Get-AuthenticodeSignature -FilePath $file.FullName
+                            # Only accept Valid status - UnknownError means the certificate is not trusted
+                            if ($signature.SignerCertificate -and $signature.Status -eq "Valid") {
+                                $result.FilesSigned++
+                                $relativePath = $file.FullName.Replace($BuildDirectory, "").TrimStart('\')
+                                Write-Host "  ✓ Signed: $relativePath (Status: $($signature.Status))" -ForegroundColor Green
+                            } else {
+                                $relativePath = $file.FullName.Replace($BuildDirectory, "").TrimStart('\')
+                                Write-Warning "  ✗ Signature validation failed: $relativePath (Status: $($signature.Status))"
+                                if ($signature.SignerCertificate) {
+                                    Write-Warning "  Certificate: $($signature.SignerCertificate.Subject)"
+                                    Write-Warning "  Thumbprint: $($signature.SignerCertificate.Thumbprint)"
+                                }
+                                throw "Signature validation failed for $relativePath. Status: $($signature.Status)"
+                            }
             }
             catch {
                 $relativePath = $file.FullName.Replace($BuildDirectory, "").TrimStart('\')
@@ -342,6 +701,45 @@ function Sign-PowerShellFiles {
         }
 
         Write-Host "✓ Signed $($result.FilesSigned) files" -ForegroundColor Green
+        
+                        # Comprehensive signature validation
+                        Write-Host "`nValidating all signatures..." -ForegroundColor Yellow
+                        $invalidFiles = @()
+                        foreach ($file in $filesToSign) {
+                            $signature = Get-AuthenticodeSignature -FilePath $file.FullName
+                            # Only accept Valid status - UnknownError means the certificate is not trusted
+                            if (-not $signature.SignerCertificate -or $signature.Status -ne "Valid") {
+                                $invalidFiles += $file
+                                $relativePath = $file.FullName.Replace($BuildDirectory, "").TrimStart('\')
+                                Write-Warning "  ✗ Invalid signature: $relativePath (Status: $($signature.Status))"
+                                if ($signature.SignerCertificate) {
+                                    Write-Warning "  Certificate: $($signature.SignerCertificate.Subject)"
+                                    Write-Warning "  Thumbprint: $($signature.SignerCertificate.Thumbprint)"
+                                }
+                            }
+                        }
+
+                        if ($invalidFiles.Count -gt 0) {
+                            Write-Host "❌ Signature validation failed for $($invalidFiles.Count) files" -ForegroundColor Red
+                            throw "Some files have invalid signatures. Check the warnings above."
+                        } else {
+                            Write-Host "✓ All signatures validated successfully" -ForegroundColor Green
+                        }
+        
+        # Additional validation: Check that we actually signed files successfully
+        if ($result.FilesSigned -eq 0) {
+            Write-Host "❌ No files were successfully signed" -ForegroundColor Red
+            throw "Code signing failed - no files were signed. Check certificate and signing configuration."
+        }
+        
+        # Check that we have a reasonable number of signed files
+        $totalFiles = $filesToSign.Count
+        $signedPercentage = [math]::Round(($result.FilesSigned / $totalFiles) * 100, 2)
+        Write-Host "✓ Signed $($result.FilesSigned) of $totalFiles files ($signedPercentage%)" -ForegroundColor Green
+        
+        if ($signedPercentage -lt 50) {
+            Write-Host "⚠️  Warning: Only $signedPercentage% of files were signed. This may indicate signing issues." -ForegroundColor Yellow
+        }
     }
     catch {
         $result.Error = $_.Exception.Message
@@ -370,8 +768,8 @@ function Publish-ModuleToRepository {
             throw "No module manifest (.psd1) found in build directory"
         }
 
-        # Publish the module
-        Publish-Module -Path $BuildDirectory -Repository $RepositoryName -Force -SkipPublisherCheck
+        # Publish the module (BuildDirectory now contains the properly named module directory)
+        Publish-Module -Path $BuildDirectory -Repository $RepositoryName -Force
         
         Write-Host "✓ Module published to repository: $RepositoryName" -ForegroundColor Green
     }

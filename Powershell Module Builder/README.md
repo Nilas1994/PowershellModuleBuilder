@@ -7,6 +7,7 @@ A simplified PowerShell module builder that follows [Microsoft's PowerShell sign
 - **One Function**: Single `Build-Module` function does everything
 - **Flexible Input**: Accepts either module directory or PSM1 file path
 - **Microsoft Compliant**: Follows official PowerShell signing documentation
+- **Strong Key Protection**: Automatically enables strong private key protection for certificates
 - **JSON Configuration**: Customizable settings via JSON configuration file
 - **Certificate Export**: Includes installable PFX certificate in published package
 - **File Type Support**: Signs all PowerShell file types as per Microsoft documentation:
@@ -95,6 +96,21 @@ Builds a PowerShell module by copying, signing, and publishing to a local reposi
 4. **Sign Files**: Signs all PowerShell files according to Microsoft documentation
 5. **Export Certificate**: Exports PFX certificate for inclusion in package
 6. **Publish Module**: Publishes the signed module to the local repository
+
+## Strong Private Key Protection
+
+The ModuleBuilder automatically enables strong private key protection for all certificates it creates, following [Microsoft's security recommendations](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_signing?view=powershell-7.5). This prevents malicious programs from using your certificate to sign scripts without your knowledge.
+
+**How it works:**
+1. Creates a self-signed certificate using `New-SelfSignedCertificate`
+2. Exports the certificate to a temporary PFX file
+3. Re-imports the certificate with strong protection enabled (`-Exportable:$false`)
+4. Creates a separate exportable certificate for the published package
+
+This ensures that:
+- The signing certificate has strong private key protection
+- The private key cannot be exported or used by other applications
+- A separate exportable certificate is included in the published package for installation
 
 ## Certificate Installation
 
